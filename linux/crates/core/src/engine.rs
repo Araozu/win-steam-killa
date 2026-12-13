@@ -57,14 +57,6 @@ impl TimerEngine {
         let utc_now: ClockFn = utc_now.unwrap_or_else(|| Arc::new(Utc::now));
         let mut state = store.load()?;
 
-        if let Some(ref st) = state
-            && st.version != CURRENT_STATE_VERSION
-        {
-            info!("Discarding unsupported v{} timer state.", st.version);
-            state = None;
-            store.clear();
-        }
-
         let now_utc = (utc_now)();
         let today = LogicalDay::for_utc(now_utc);
         if let Some(ref st) = state
@@ -144,9 +136,10 @@ impl TimerEngine {
 
     fn adjacent_carry(old: Option<&TimerState>, today: &str) -> i64 {
         let Some(old) = old else { return 0 };
-        let (Some(old_date), Some(today_date)) =
-            (LogicalDay::parse(&old.logical_day), LogicalDay::parse(today))
-        else {
+        let (Some(old_date), Some(today_date)) = (
+            LogicalDay::parse(&old.logical_day),
+            LogicalDay::parse(today),
+        ) else {
             return 0;
         };
         if old_date != today_date - Duration::days(1) {
@@ -408,10 +401,7 @@ impl TimerEngine {
         if let Some(req_id) = req
             .and_then(|r| r.request_id.as_deref())
             .filter(|id| !id.trim().is_empty())
-            && let Some((_, cached)) = inner
-                .recent_mutations
-                .iter()
-                .find(|(id, _)| id == req_id)
+            && let Some((_, cached)) = inner.recent_mutations.iter().find(|(id, _)| id == req_id)
         {
             return cached.clone();
         }
@@ -457,9 +447,7 @@ impl TimerEngine {
                 resp.action_note = Self::build_recheck_note(&resp);
                 resp
             }
-            "kill" | "stop" | "forceclose" | "force-close" => {
-                self.force_close(st, now_utc, resp)
-            }
+            "kill" | "stop" | "forceclose" | "force-close" => self.force_close(st, now_utc, resp),
             "start" => {
                 self.fill(&mut resp, st, now_utc, true, None, None, None);
                 Self::fail(
@@ -537,7 +525,10 @@ impl TimerEngine {
             .unwrap_or(false)
         {
             self.fill(&mut resp, st, now_utc, true, None, None, None);
-            return Self::fail("Borrow is unavailable on Sundays — enjoy the 4h budget.", resp);
+            return Self::fail(
+                "Borrow is unavailable on Sundays — enjoy the 4h budget.",
+                resp,
+            );
         }
 
         let cost = limits::BORROW_COST_SECS;
@@ -589,26 +580,83 @@ impl TimerEngine {
         resp
     }
 
+    // A status poll between minute ticks must show the same countdown as
+    // the next tick without committing time or moving the accounting boundary.
+    fn pending_play(st: &TimerState, now_utc: DateTime<Utc>) -> f64 {
+        if !st.running
+            || !limits::is_play_allowed(PolicyClock::from_utc(now_utc))
+            || st.cooldown_until_utc.is_some_and(|until| until > now_utc)
+        {
+            return 0.0;
+        }
+        let gap_secs = st
+            .last_tick_utc
+            .map(|prev| (now_utc - prev).num_milliseconds() as f64 / 1000.0)
+            .unwrap_or(0.0)
+            .clamp(0.0, MAX_TICK_CREDIT_SECS);
+        gap_secs
+            .min(left(Self::effective_of(st), st.used_seconds))
+            .min(left(
+                limits::SESSION_MAX_SECS as f64,
+                st.session_used_seconds,
+            ))
+    }
+
+    fn accrue(st: &mut TimerState, gap_secs: f64, dota_running: bool) {
+        let effective = Self::effective_of(st);
+        let session_max = limits::SESSION_MAX_SECS as f64;
+        st.used_seconds = (st.used_seconds + gap_secs).min(effective);
+        st.session_used_seconds += gap_secs;
+        if left(effective, st.used_seconds) <= 0.0 {
+            st.used_seconds = effective;
+        }
+        if left(session_max, st.session_used_seconds) <= 0.0 {
+            st.session_used_seconds = session_max;
+        }
+
+        if dota_running && !limits::is_dota_forbidden_logical_day(&st.logical_day) {
+            let dota_weekend = Self::is_dota_weekend(&st.logical_day);
+            let eff_dota = Self::effective_dota_of(st, dota_weekend);
+            let d_left = left(eff_dota, Self::dota_used_of(st, dota_weekend));
+            let mut used = Self::dota_used_of(st, dota_weekend) + gap_secs.min(d_left);
+            if used < eff_dota && left(eff_dota, used) <= 0.0 {
+                used = eff_dota;
+            }
+            if dota_weekend {
+                st.dota_weekend_used_seconds = used;
+            } else {
+                st.dota_weekday_used_seconds = used;
+            }
+        }
+    }
+
     fn force_close(
         &self,
         st: &mut TimerState,
         now_utc: DateTime<Utc>,
         mut resp: IpcResponse,
     ) -> IpcResponse {
-        let before = self.processes.snapshot(&mut st.seen_games, &st.game_history);
-        Self::record_sighted_games(st, &before, now_utc, 0.0);
-        let n = self.processes.kill_play_set(&st.seen_games, &st.game_history);
+        let before = self
+            .processes
+            .snapshot(&mut st.seen_games, &st.game_history);
+        let played = if before.playing {
+            Self::pending_play(st, now_utc)
+        } else {
+            0.0
+        };
+        if played > 0.0 {
+            Self::accrue(st, played, before.dota_running);
+        }
+        Self::record_sighted_games(st, &before, now_utc, played);
+        let n = self
+            .processes
+            .kill_play_set(&st.seen_games, &st.game_history);
         Self::trim_seen_games(st);
 
         let mut note = if st.running {
             let len_secs = st.session_used_seconds;
-            st.running = false;
+            let cd_secs = Self::end_session(st, now_utc);
             if len_secs > 0.0 {
-                let cd_secs = limits::cooldown_seconds_for_session(len_secs);
-                st.cooldown_until_utc = Some(now_utc + Duration::seconds(cd_secs as i64));
-                st.last_session_seconds = len_secs;
-                st.session_used_seconds = 0.0;
-                st.session_warned = false;
                 let msg = if n > 0 {
                     format!(
                         "Closed {n} Steam process(es). Timer stopped — cooldown {} (this session ran {}).",
@@ -628,8 +676,6 @@ impl TimerEngine {
                 );
                 msg
             } else {
-                st.session_used_seconds = 0.0;
-                st.session_warned = false;
                 info!("Manual force-close: killed {n}, no session time.");
                 if n > 0 {
                     format!(
@@ -655,7 +701,9 @@ impl TimerEngine {
             note.push_str(" Warning: state save failed.");
         }
 
-        let after = self.processes.snapshot(&mut st.seen_games, &st.game_history);
+        let after = self
+            .processes
+            .snapshot(&mut st.seen_games, &st.game_history);
         if Self::record_sighted_games(st, &after, now_utc, 0.0) {
             self.save_state_best_effort(st);
         }
@@ -691,25 +739,39 @@ impl TimerEngine {
         detail: Option<&DetailedSnapshot>,
     ) {
         let owned_snap;
-        let snap = if live_check && steam_cache.is_none() && dota_cache.is_none() && detail.is_none()
-        {
-            let before = st.seen_games.len();
-            owned_snap = self.processes.snapshot(&mut st.seen_games, &st.game_history);
-            let history_changed = Self::record_sighted_games(st, &owned_snap, now_utc, 0.0);
-            if st.seen_games.len() != before || history_changed {
-                self.save_state_best_effort(st);
-            }
-            Some(&owned_snap)
-        } else {
-            detail
-        };
+        let snap =
+            if live_check && steam_cache.is_none() && dota_cache.is_none() && detail.is_none() {
+                let before = st.seen_games.len();
+                owned_snap = self
+                    .processes
+                    .snapshot(&mut st.seen_games, &st.game_history);
+                let history_changed = Self::record_sighted_games(st, &owned_snap, now_utc, 0.0);
+                if st.seen_games.len() != before || history_changed {
+                    self.save_state_best_effort(st);
+                }
+                Some(&owned_snap)
+            } else {
+                detail
+            };
 
         let (playing, dota_running) = if let Some(s) = snap {
             (s.playing, s.dota_running)
         } else {
-            (steam_cache.unwrap_or(st.running), dota_cache.unwrap_or(false))
+            (
+                steam_cache.unwrap_or(st.running),
+                dota_cache.unwrap_or(false),
+            )
         };
 
+        let mut projected;
+        let pending = Self::pending_play(st, now_utc);
+        let st = if playing && pending > 0.0 {
+            projected = st.clone();
+            Self::accrue(&mut projected, pending, dota_running);
+            &projected
+        } else {
+            &*st
+        };
         let effective = Self::effective_of(st);
         let remaining = left(effective, st.used_seconds);
         let cd_rem = st
@@ -828,6 +890,7 @@ impl TimerEngine {
         }
         let cd_secs = limits::cooldown_seconds_for_session(st.session_used_seconds);
         st.running = false;
+        st.session_start_utc = None;
         st.last_session_seconds = st.session_used_seconds;
         st.session_used_seconds = 0.0;
         st.session_warned = false;
@@ -857,18 +920,16 @@ impl TimerEngine {
         let st = self.ensure_day(&mut inner, &today, now_utc);
         self.ensure_week(st, &today);
 
-        let snap = self.processes.snapshot(&mut st.seen_games, &st.game_history);
+        let snap = self
+            .processes
+            .snapshot(&mut st.seen_games, &st.game_history);
         // Record sighted game paths immediately on every tick (including blocked
         // windows) so orphan detection and kill enforcement always have paths.
         Self::record_sighted_games(st, &snap, now_utc, 0.0);
         let playing = snap.playing;
         let dota_running = snap.dota_running;
 
-        let mut gap_secs = st
-            .last_tick_utc
-            .map(|prev| (now_utc - prev).num_milliseconds() as f64 / 1000.0)
-            .unwrap_or(0.0)
-            .clamp(0.0, MAX_TICK_CREDIT_SECS);
+        let gap_secs = Self::pending_play(st, now_utc);
         st.last_tick_utc = Some(now_utc);
 
         let dota_weekend = limits::is_weekend(now_local.weekday());
@@ -897,10 +958,7 @@ impl TimerEngine {
             }
         }
 
-        let in_cooldown = st
-            .cooldown_until_utc
-            .map(|u| u > now_utc)
-            .unwrap_or(false);
+        let in_cooldown = st.cooldown_until_utc.map(|u| u > now_utc).unwrap_or(false);
 
         // Weekday play windows.
         if !play_allowed {
@@ -908,7 +966,9 @@ impl TimerEngine {
             let block_key = format!("w:{}", next_allowed_local.format("%Y-%m-%d %H:%M"));
             let first_in_block = block_key != last_window_note_key;
             if playing || dota_running {
-                let n = self.processes.kill_play_set(&st.seen_games, &st.game_history);
+                let n = self
+                    .processes
+                    .kill_play_set(&st.seen_games, &st.game_history);
                 info!("Outside play hours, blocked launch killed {n}.");
                 self.save_state_best_effort(st);
                 if first_in_block {
@@ -973,7 +1033,9 @@ impl TimerEngine {
             let mut body =
                 "Daily budget used. Steam is already closed. Back after 00:00.".to_string();
             if playing {
-                let n = self.processes.kill_play_set(&st.seen_games, &st.game_history);
+                let n = self
+                    .processes
+                    .kill_play_set(&st.seen_games, &st.game_history);
                 info!("Budget exhausted, enforcing kill: {n}");
                 body = if n > 0 {
                     format!("Daily budget used. Closed {n} Steam process(es). Back after 00:00.")
@@ -996,7 +1058,9 @@ impl TimerEngine {
             let cd_until = st.cooldown_until_utc.unwrap();
             let cd_rem = ((cd_until - now_utc).num_milliseconds() as f64 / 1000.0).max(0.0);
             if playing {
-                let n = self.processes.kill_play_set(&st.seen_games, &st.game_history);
+                let n = self
+                    .processes
+                    .kill_play_set(&st.seen_games, &st.game_history);
                 st.running = false;
                 st.session_used_seconds = 0.0;
                 st.session_warned = false;
@@ -1034,35 +1098,9 @@ impl TimerEngine {
                 st.session_start_utc = Some(now_utc);
                 st.session_used_seconds = 0.0;
                 st.session_warned = false;
-                gap_secs = 0.0;
                 info!("Auto session started (steam detected).");
             }
-            let daily_l = left(effective, st.used_seconds);
-            let sess_l = left(session_max, st.session_used_seconds);
-            gap_secs = gap_secs.min(daily_l.min(sess_l));
-
-            st.used_seconds = (st.used_seconds + gap_secs).min(effective);
-            st.session_used_seconds += gap_secs;
-            if left(effective, st.used_seconds) <= 0.0 {
-                st.used_seconds = effective;
-            }
-            if left(session_max, st.session_used_seconds) <= 0.0 {
-                st.session_used_seconds = session_max;
-            }
-
-            if dota_running && !dota_forbidden {
-                let eff_dota = Self::effective_dota_of(st, dota_weekend);
-                let d_left = left(eff_dota, Self::dota_used_of(st, dota_weekend));
-                let mut used = Self::dota_used_of(st, dota_weekend) + gap_secs.min(d_left);
-                if used < eff_dota && left(eff_dota, used) <= 0.0 {
-                    used = eff_dota;
-                }
-                if dota_weekend {
-                    st.dota_weekend_used_seconds = used;
-                } else {
-                    st.dota_weekday_used_seconds = used;
-                }
-            }
+            Self::accrue(st, gap_secs, dota_running);
 
             // Accrue per-game playtime.
             Self::record_sighted_games(st, &snap, now_utc, gap_secs);
@@ -1117,7 +1155,11 @@ impl TimerEngine {
                 }
             }
 
-            if !st.dota_warned && !dota_forbidden && dota_running && d_rem <= warn_before && d_rem > 0.0
+            if !st.dota_warned
+                && !dota_forbidden
+                && dota_running
+                && d_rem <= warn_before
+                && d_rem > 0.0
             {
                 st.dota_warned = true;
                 notes.push((
@@ -1133,7 +1175,9 @@ impl TimerEngine {
 
             // Budget hit on this tick.
             if reached(st.used_seconds, effective) {
-                let n = self.processes.kill_play_set(&st.seen_games, &st.game_history);
+                let n = self
+                    .processes
+                    .kill_play_set(&st.seen_games, &st.game_history);
                 st.kill_notified = true;
                 Self::end_session(st, now_utc);
                 self.save_state_best_effort(st);
@@ -1183,7 +1227,9 @@ impl TimerEngine {
 
             // Session max reached.
             if reached(st.session_used_seconds, session_max) {
-                let n = self.processes.kill_play_set(&st.seen_games, &st.game_history);
+                let n = self
+                    .processes
+                    .kill_play_set(&st.seen_games, &st.game_history);
                 let cd = Self::end_session(st, now_utc);
                 let until_txt = st
                     .cooldown_until_utc
@@ -1283,13 +1329,21 @@ mod tests {
     }
 
     impl PlayProcesses for FakeProcesses {
-        fn snapshot(&self, _seen_games: &mut Vec<String>, _history: &[GameRecord]) -> DetailedSnapshot {
+        fn snapshot(
+            &self,
+            _seen_games: &mut Vec<String>,
+            _history: &[GameRecord],
+        ) -> DetailedSnapshot {
             let playing = *self.playing.lock().unwrap();
             let dota = *self.dota.lock().unwrap();
             DetailedSnapshot {
                 playing: playing || dota,
                 dota_running: dota,
-                clients: if playing { vec!["steam (100)".into()] } else { vec![] },
+                clients: if playing {
+                    vec!["steam (100)".into()]
+                } else {
+                    vec![]
+                },
                 games: vec![],
                 matched_orphans: vec![],
             }
@@ -1319,7 +1373,12 @@ mod tests {
 
     fn make_engine(
         start: DateTime<Utc>,
-    ) -> (TempDir, Arc<Mutex<DateTime<Utc>>>, Arc<FakeProcesses>, TimerEngine) {
+    ) -> (
+        TempDir,
+        Arc<Mutex<DateTime<Utc>>>,
+        Arc<FakeProcesses>,
+        TimerEngine,
+    ) {
         let dir = TempDir::new().unwrap();
         let clock = Arc::new(Mutex::new(start));
         let clock_clone = clock.clone();
@@ -1480,6 +1539,58 @@ mod tests {
         assert!(st.dota_weekend_budget);
         assert_eq!(st.dota_carryover_seconds, 1200.0);
         assert_eq!(st.dota_budget_seconds, 14400.0 + 1200.0);
+    }
+
+    #[test]
+    fn polls_between_ticks_and_force_close_account_for_play_exactly_once() {
+        let (_dir, clock, procs, engine) = make_engine(policy_utc(2026, 11, 28, 12, 0, 0));
+        procs.set(true, true);
+        engine.tick();
+        let status = IpcRequest {
+            cmd: "status".into(),
+            ..Default::default()
+        };
+        for seconds in [15, 30, 45, 60] {
+            *clock.lock().unwrap() += Duration::seconds(15);
+            let r = engine.handle(Some(&status));
+            assert_eq!(r.used_seconds, f64::from(seconds));
+            assert_eq!(r.session_elapsed_seconds, r.used_seconds);
+            assert_eq!(r.dota_used_seconds, r.used_seconds);
+        }
+        assert_eq!(engine.store.load().unwrap().unwrap().used_seconds, 0.0);
+        engine.tick();
+        assert_eq!(engine.handle(Some(&status)).used_seconds, 60.0);
+        *clock.lock().unwrap() += Duration::seconds(35);
+        let r = engine.handle(Some(&IpcRequest {
+            cmd: "kill".into(),
+            ..Default::default()
+        }));
+        assert_eq!(r.used_seconds, 95.0);
+        assert_eq!(r.dota_used_seconds, 95.0);
+        assert_eq!(r.last_session_seconds, 95.0);
+        assert_eq!(r.cooldown_total_seconds, 300.0);
+        assert_eq!(engine.store.load().unwrap().unwrap().used_seconds, 95.0);
+    }
+
+    #[test]
+    fn unknown_state_version_does_not_erase_primary_or_backup() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("state.json");
+        let backup = dir.path().join("state.json.bak");
+        let data = r#"{"version":999,"logicalDay":"2026-11-28","usedSeconds":300}"#;
+        std::fs::write(&path, data).unwrap();
+        std::fs::write(&backup, data).unwrap();
+        let result = TimerEngine::new(
+            StateStore::new(Some(path.clone())),
+            Arc::new(FakeProcesses::new()),
+            None,
+        );
+        assert!(matches!(
+            result,
+            Err(StateStoreError::UnsupportedVersion(999))
+        ));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), data);
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), data);
     }
 
     #[test]

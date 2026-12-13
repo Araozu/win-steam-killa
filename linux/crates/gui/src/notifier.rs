@@ -73,9 +73,7 @@ impl Default for Notifier {
 
 impl Notifier {
     pub fn send(&self, title: &str, body: &str, urgent: bool) {
-        let _ = self
-            .tx
-            .send((title.to_string(), body.to_string(), urgent));
+        let _ = self.tx.send((title.to_string(), body.to_string(), urgent));
     }
 
     pub fn process_status(&mut self, resp: &IpcResponse) {
@@ -152,7 +150,10 @@ impl Notifier {
                 self.enforce_told = true;
                 self.send(
                     "Steam time is up",
-                    &format!("Daily budget used. Blocked until {}.", limits::RESET_CLOCK_TEXT),
+                    &format!(
+                        "Daily budget used. Blocked until {}.",
+                        limits::RESET_CLOCK_TEXT
+                    ),
                     true,
                 );
             }
@@ -164,9 +165,7 @@ impl Notifier {
             let key = format!(
                 "{}|cd|{}",
                 resp.logical_day,
-                resp.cooldown_until_utc
-                    .map(|u| u.timestamp())
-                    .unwrap_or(0)
+                resp.cooldown_until_utc.map(|u| u.timestamp()).unwrap_or(0)
             );
             if self.seen_cooldown_key.as_deref() != Some(&key) {
                 self.seen_cooldown_key = Some(key);

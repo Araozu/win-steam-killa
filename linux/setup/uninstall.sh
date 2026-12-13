@@ -16,6 +16,8 @@ rm -f /etc/systemd/system/steamtimerd.service \
       /etc/systemd/system/steamtimer-watchdog.timer \
       /usr/local/bin/steamtimerd \
       /usr/local/bin/steamtimer \
+      /usr/share/icons/hicolor/scalable/apps/dev.araoz.SteamTimer.svg \
+      /usr/share/applications/dev.araoz.SteamTimer.desktop \
       /usr/share/applications/steamtimer.desktop \
       /etc/xdg/autostart/steamtimer.desktop
 

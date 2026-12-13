@@ -34,10 +34,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install GTK4 and libadwaita dev libraries
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libdbus-1-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libdbus-1-dev pkg-config librsvg2-common xvfb xauth xdotool dbus-daemon
       - uses: dtolnay/rust-toolchain@stable
       - name: Check and test Linux Rust workspace
         working-directory: linux
         run: |
-          cargo test --workspace
-          cargo build --workspace --release
+          cargo test --workspace --locked
+          cargo build --workspace --release --locked
+          bash tests/daemon.sh
+          xvfb-run -a dbus-run-session -- bash tests/desktop.sh

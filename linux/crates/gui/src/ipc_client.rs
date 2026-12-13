@@ -52,7 +52,10 @@ pub fn send_request(socket_path: &Path, req: &IpcRequest, timeout: Duration) -> 
         Ok(w) => w,
         Err(err) => return IpcReply::err(format!("Socket error: {err}")),
     };
-    if let Err(err) = writer.write_all(payload.as_bytes()).and_then(|_| writer.flush()) {
+    if let Err(err) = writer
+        .write_all(payload.as_bytes())
+        .and_then(|_| writer.flush())
+    {
         return IpcReply::err(format!("Failed sending command to steamtimerd: {err}"));
     }
 

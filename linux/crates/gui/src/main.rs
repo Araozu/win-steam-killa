@@ -4,12 +4,11 @@ mod tray;
 mod window;
 mod workout_view;
 
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use clap::{Parser, Subcommand};
 use gtk4::prelude::*;
+use gtk4::{gio, glib};
 use libadwaita as adw;
 use serde_json::json;
 use steamtimer_core::clock::PolicyClock;
@@ -74,7 +73,10 @@ fn main() -> std::process::ExitCode {
 
 fn run_cli(socket: &Path, cmd: Command) -> std::process::ExitCode {
     match cmd {
-        Command::Status { json: raw_json, waybar } => {
+        Command::Status {
+            json: raw_json,
+            waybar,
+        } => {
             let reply = send_request(
                 socket,
                 &IpcRequest {
@@ -198,11 +200,30 @@ fn run_action_cli(
 }
 
 fn run_gui(socket_path: PathBuf, start_hidden: bool) -> std::process::ExitCode {
+    // Without a session bus GApplication silently falls back to non-unique
+    // mode, starting a separate poller and notifier on every launch.
+    if let Err(err) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>) {
+        eprintln!("Steam Timer needs a desktop D-Bus session: {err}");
+        return std::process::ExitCode::FAILURE;
+    }
+
     let app = adw::Application::builder()
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .application_id("dev.araoz.SteamTimer")
         .build();
 
-    app.connect_startup(|_| {
+    app.add_main_option(
+        "hidden",
+        glib::Char(0),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        "Start in the tray",
+        None,
+    );
+
+    // Startup runs only in the primary instance. Its application window
+    // holds the app alive even before the first visible activation.
+    app.connect_startup(move |app| {
         let provider = gtk4::CssProvider::new();
         provider.load_from_string(include_str!("style.css"));
         if let Some(display) = gtk4::gdk::Display::default() {
@@ -212,28 +233,26 @@ fn run_gui(socket_path: PathBuf, start_hidden: bool) -> std::process::ExitCode {
                 gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
         }
+
+        gtk4::Window::set_default_icon_name("dev.araoz.SteamTimer");
+        app.set_accels_for_action("window.close", &["<Control>w"]);
+        let ui = MainUi::build(app, socket_path.clone());
+        app.connect_activate(move |_| ui.show_main());
     });
 
-    let ui_cell: Rc<RefCell<Option<MainUi>>> = Rc::new(RefCell::new(None));
-    let first_activate = Rc::new(RefCell::new(true));
-
-    app.connect_activate(move |app| {
-        let mut ui_borrow = ui_cell.borrow_mut();
-        let is_first = {
-            let mut f = first_activate.borrow_mut();
-            let was = *f;
-            *f = false;
-            was
-        };
-
-        let ui = ui_borrow.get_or_insert_with(|| MainUi::build(app, socket_path.clone()));
-        if !(is_first && start_hidden) {
-            ui.show_main();
+    // Each launch forwards its own intent, including a second autostart.
+    app.connect_command_line(|app, cmd| {
+        if !cmd.options_dict().contains("hidden") {
+            app.activate();
         }
+        0
     });
 
-    // Pass empty args to GTK since clap already parsed CLI arguments.
-    let exit_code = app.run_with_args::<&str>(&[]);
+    let mut args = vec!["steamtimer"];
+    if start_hidden {
+        args.push("--hidden");
+    }
+    let exit_code = app.run_with_args(&args);
     if exit_code.value() == 0 {
         std::process::ExitCode::SUCCESS
     } else {

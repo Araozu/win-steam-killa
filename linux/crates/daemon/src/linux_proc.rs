@@ -17,7 +17,6 @@ const FLATPAK_STEAM_CGROUP_MARKER: &str = "app-flatpak-com.valvesoftware.Steam-"
 struct ProcInfo {
     pid: i32,
     ppid: i32,
-    uid: u32,
     starttime: u64,
     comm: String,
     exe: String,
@@ -132,7 +131,7 @@ impl ProcInfo {
 
     fn is_steam_game_path(&self) -> bool {
         let path_l = self.effective_path().to_ascii_lowercase();
-        path_l.contains("steamapps/common/") || path_l.contains("steamapps\\common\\")
+        path_l.contains("/steamapps/common/") || path_l.contains(r"\steamapps\common\")
     }
 }
 
@@ -198,11 +197,11 @@ fn read_proc_starttime(pid: i32) -> Option<u64> {
 }
 
 pub struct LinuxPlayProcesses {
-    target_uid: Option<u32>,
+    target_uid: u32,
 }
 
 impl LinuxPlayProcesses {
-    pub fn new(target_uid: Option<u32>) -> Self {
+    pub fn new(target_uid: u32) -> Self {
         Self { target_uid }
     }
 
@@ -224,23 +223,14 @@ impl LinuxPlayProcesses {
             if pid <= 1 || pid == self_pid {
                 continue;
             }
-            if let Some(info) = Self::read_proc(pid) {
-                // Never touch root processes, and when scoped to a target UID ignore all other UIDs.
-                if info.uid == 0 {
-                    continue;
-                }
-                if let Some(expected_uid) = self.target_uid
-                    && info.uid != expected_uid
-                {
-                    continue;
-                }
+            if let Some(info) = self.read_proc(pid) {
                 procs.push(info);
             }
         }
         procs
     }
 
-    fn read_proc(pid: i32) -> Option<ProcInfo> {
+    fn read_proc(&self, pid: i32) -> Option<ProcInfo> {
         let base = format!("/proc/{pid}");
         let stat = fs::read_to_string(format!("{base}/stat")).ok()?;
         let lparen = stat.find('(')?;
@@ -251,18 +241,24 @@ impl LinuxPlayProcesses {
         let stat_comm = &stat[lparen + 1..rparen];
         let rest = stat.get(rparen + 2..)?;
         let fields: Vec<&str> = rest.split_whitespace().collect();
-        if fields.len() <= 19 {
+        if fields.len() <= 19 || fields[0] == "Z" {
             return None;
         }
         let ppid = fields[1].parse::<i32>().ok()?;
         let starttime = fields[19].parse::<u64>().ok()?;
 
         let status = fs::read_to_string(format!("{base}/status")).ok()?;
-        let uid = status
+        // Filter before reading command lines and environments. Ignore privileged
+        // helpers even when launched by the target user.
+        let mut uids = status
             .lines()
-            .find_map(|line| line.strip_prefix("Uid:"))
-            .and_then(|vals| vals.split_whitespace().next())
-            .and_then(|u| u.parse::<u32>().ok())?;
+            .find_map(|line| line.strip_prefix("Uid:"))?
+            .split_whitespace();
+        let real_uid = uids.next()?.parse::<u32>().ok()?;
+        let effective_uid = uids.next()?.parse::<u32>().ok()?;
+        if real_uid == 0 || real_uid != self.target_uid || effective_uid != self.target_uid {
+            return None;
+        }
 
         let comm = fs::read_to_string(format!("{base}/comm"))
             .map(|s| s.trim_end_matches(['\n', '\r']).to_string())
@@ -306,7 +302,6 @@ impl LinuxPlayProcesses {
         Some(ProcInfo {
             pid,
             ppid,
-            uid,
             starttime,
             comm,
             exe,
@@ -370,6 +365,11 @@ impl LinuxPlayProcesses {
         extra_names: &HashSet<String>,
         known_paths: &HashMap<String, Vec<String>>,
     ) -> bool {
+        // A browser, interpreter, or system helper can be a Steam child.
+        // Its recorded path must never make every independent instance a game.
+        if !proc_info.is_steam_game_path() {
+            return false;
+        }
         let (name, live_path) = proc_info.effective_identity();
         if name.is_empty() || is_ignored_play_process(&name) {
             return false;
@@ -659,7 +659,6 @@ mod tests {
         ProcInfo {
             pid,
             ppid,
-            uid: 1000,
             starttime: 1000 + pid as u64,
             comm: comm.into(),
             exe: exe.into(),
@@ -672,7 +671,12 @@ mod tests {
 
     #[test]
     fn syncthing_in_steam_subtree_or_flatpak_scope_is_never_killed() {
-        let mut steam = proc_fixture(100, 1, "steam", "/home/u/.local/share/Steam/ubuntu12_32/steam");
+        let mut steam = proc_fixture(
+            100,
+            1,
+            "steam",
+            "/home/u/.local/share/Steam/ubuntu12_32/steam",
+        );
         steam.cgroup = "0::/user.slice/app-flatpak-com.valvesoftware.Steam-1.scope".into();
         let mut syncthing = proc_fixture(101, 100, "syncthing", "/usr/bin/syncthing");
         syncthing.cgroup = steam.cgroup.clone();
@@ -684,7 +688,12 @@ mod tests {
 
     #[test]
     fn wine_proton_dota2_is_classified_detected_and_killed_as_dota() {
-        let steam = proc_fixture(100, 1, "steam", "/home/u/.local/share/Steam/ubuntu12_32/steam");
+        let steam = proc_fixture(
+            100,
+            1,
+            "steam",
+            "/home/u/.local/share/Steam/ubuntu12_32/steam",
+        );
         let mut wine_dota = proc_fixture(200, 100, "wine64-preloade", "/usr/bin/wine64-preloader");
         wine_dota.cmdline = vec![
             r"Z:\home\u\.local\share\Steam\steamapps\common\dota 2 beta\game\bin\win64\dota2.exe"
@@ -693,7 +702,11 @@ mod tests {
         wine_dota.steam_env = true;
 
         let mut seen = Vec::new();
-        let snap = LinuxPlayProcesses::snapshot_from_procs(&[steam.clone(), wine_dota.clone()], &mut seen, &[]);
+        let snap = LinuxPlayProcesses::snapshot_from_procs(
+            &[steam.clone(), wine_dota.clone()],
+            &mut seen,
+            &[],
+        );
         assert!(snap.playing);
         assert!(snap.dota_running);
         assert!(snap.games.iter().any(|g| g.name == "dota2.exe"));
@@ -764,6 +777,29 @@ mod tests {
         let targets = LinuxPlayProcesses::select_play_kill_targets(&[portal_game], &seen, &[]);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].0, 400);
+    }
+
+    #[test]
+    fn steam_child_history_does_not_target_independent_apps() {
+        for path in [
+            "/usr/bin/firefox",
+            "/usr/bin/python3.13",
+            "/home/u/notsteamapps/common/tool",
+        ] {
+            let name = path.rsplit('/').next().unwrap();
+            let app = proc_fixture(501, 1, name, path);
+            let mut seen = vec![name.to_owned()];
+            let history = [GameRecord {
+                name: name.into(),
+                path: path.into(),
+                total_seconds: 0.0,
+                last_seen_utc: None,
+            }];
+            let all = &[app];
+            let snap = LinuxPlayProcesses::snapshot_from_procs(all, &mut seen, &history);
+            assert!(!snap.playing, "{path}");
+            assert!(LinuxPlayProcesses::select_play_kill_targets(all, &seen, &history).is_empty());
+        }
     }
 
     #[test]

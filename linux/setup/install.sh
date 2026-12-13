@@ -3,21 +3,22 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LINUX_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-TARGET_USER="${SUDO_USER:-$USER}"
+build=(cargo build --workspace --release --locked --target-dir "$LINUX_DIR/target")
 
-# Build as the non-root user first so cargo/rustup toolchain and target ownership stay clean.
-if [[ $EUID -eq 0 ]]; then
-    if [[ -n "${SUDO_USER:-}" ]]; then
-        echo "Building release binaries as $SUDO_USER..."
-        sudo -u "$SUDO_USER" -H bash -lc "cd '$LINUX_DIR' && cargo build --workspace --release"
-    else
-        echo "Building release binaries..."
-        (cd "$LINUX_DIR" && cargo build --workspace --release)
-    fi
-else
+if [[ $EUID -ne 0 ]]; then
     echo "Building release binaries..."
-    (cd "$LINUX_DIR" && cargo build --workspace --release)
-    exec sudo -E "$0" "$@"
+    (cd "$LINUX_DIR" && "${build[@]}")
+    exec sudo "$SCRIPT_DIR/install.sh" --install-built
+fi
+
+TARGET_USER="${SUDO_USER:-}"
+if [[ -z "$TARGET_USER" || $(id -u "$TARGET_USER") == 0 ]]; then
+    echo "Run the installer from the non-root account that uses Steam." >&2
+    exit 1
+fi
+if [[ ${1:-} != --install-built ]]; then
+    echo "Building release binaries as $TARGET_USER..."
+    (cd "$LINUX_DIR" && sudo -u "$TARGET_USER" -H bash -lc 'exec "$@"' bash "${build[@]}")
 fi
 
 DAEMON_BIN="$LINUX_DIR/target/release/steamtimerd"
@@ -34,7 +35,7 @@ if ! getent group steamtimer >/dev/null; then
 fi
 
 ADDED_GROUP=0
-if [[ "$TARGET_USER" != "root" ]] && ! id -nG "$TARGET_USER" | tr ' ' '\n' | grep -qx steamtimer; then
+if ! id -nG "$TARGET_USER" | tr ' ' '\n' | grep -qx steamtimer; then
     usermod -aG steamtimer "$TARGET_USER"
     ADDED_GROUP=1
 fi
@@ -49,16 +50,16 @@ install -m 0755 "$GUI_BIN" /usr/local/bin/steamtimer
 
 echo "Configuring target user in /etc/steamtimer/env..."
 install -d -m 0755 /etc/steamtimer
-if [[ "$TARGET_USER" != "root" ]]; then
-    if [[ -f /etc/steamtimer/env ]]; then
-        grep -v '^STEAMTIMER_TARGET_USER=' /etc/steamtimer/env > /etc/steamtimer/env.tmp || true
-        printf 'STEAMTIMER_TARGET_USER=%s\n' "$TARGET_USER" >> /etc/steamtimer/env.tmp
-        mv /etc/steamtimer/env.tmp /etc/steamtimer/env
-    else
-        printf 'STEAMTIMER_TARGET_USER=%s\n' "$TARGET_USER" > /etc/steamtimer/env
-    fi
-    chmod 0644 /etc/steamtimer/env
+umask 077
+if [[ -f /etc/steamtimer/env ]]; then
+    sed '/^STEAMTIMER_TARGET_\(USER\|UID\)=/d' /etc/steamtimer/env > /etc/steamtimer/env.tmp
+else
+    : > /etc/steamtimer/env.tmp
 fi
+printf 'STEAMTIMER_TARGET_USER=%s\n' "$TARGET_USER" >> /etc/steamtimer/env.tmp
+chmod 0600 /etc/steamtimer/env.tmp
+mv /etc/steamtimer/env.tmp /etc/steamtimer/env
+umask 022
 
 echo "Installing systemd units..."
 install -m 0644 "$SCRIPT_DIR/steamtimerd.service" /etc/systemd/system/steamtimerd.service
@@ -66,7 +67,9 @@ install -m 0644 "$SCRIPT_DIR/steamtimer-watchdog.service" /etc/systemd/system/st
 install -m 0644 "$SCRIPT_DIR/steamtimer-watchdog.timer" /etc/systemd/system/steamtimer-watchdog.timer
 
 echo "Installing desktop entries..."
-install -D -m 0644 "$SCRIPT_DIR/steamtimer.desktop" /usr/share/applications/steamtimer.desktop
+install -D -m 0644 "$SCRIPT_DIR/dev.araoz.SteamTimer.svg" /usr/share/icons/hicolor/scalable/apps/dev.araoz.SteamTimer.svg
+install -D -m 0644 "$SCRIPT_DIR/steamtimer.desktop" /usr/share/applications/dev.araoz.SteamTimer.desktop
+rm -f /usr/share/applications/steamtimer.desktop # Previous launcher ID
 install -D -m 0644 "$SCRIPT_DIR/steamtimer-autostart.desktop" /etc/xdg/autostart/steamtimer.desktop
 
 systemctl daemon-reload

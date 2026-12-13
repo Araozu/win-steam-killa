@@ -28,7 +28,10 @@ pub fn atomic_write_durable(
     keep_backup: bool,
     preserve_existing_backup: bool,
 ) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
     let mut tmp_os = path.as_os_str().to_os_string();
@@ -107,7 +110,6 @@ pub struct GameRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TimerState {
-    #[serde(default = "default_version")]
     pub version: i32,
     #[serde(default)]
     pub logical_day: String,
@@ -165,10 +167,6 @@ pub struct TimerState {
     pub dota_forbidden_notified: bool,
 }
 
-fn default_version() -> i32 {
-    CURRENT_STATE_VERSION
-}
-
 impl Default for TimerState {
     fn default() -> Self {
         Self {
@@ -208,6 +206,8 @@ impl Default for TimerState {
 pub enum StateStoreError {
     #[error("SteamTimer state and backup are unreadable; refusing to erase usage.")]
     CorruptState,
+    #[error("Unsupported timer state version {0}; refusing to erase usage.")]
+    UnsupportedVersion(i32),
     #[error("I/O error accessing timer state: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON serialization error: {0}")]
@@ -251,19 +251,20 @@ impl StateStore {
         let mut found = false;
 
         for (path, is_backup) in candidates {
-            if !path.exists() {
-                continue;
-            }
-            found = true;
-            let Ok(text) = fs::read_to_string(&path) else {
-                continue;
+            let text = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    found = true;
+                    continue;
+                }
             };
+            found = true;
             let Ok(state) = serde_json::from_str::<TimerState>(&text) else {
                 continue;
             };
             if state.version != CURRENT_STATE_VERSION {
-                guard.primary_corrupt = is_backup;
-                return Ok(Some(state));
+                return Err(StateStoreError::UnsupportedVersion(state.version));
             }
             if LogicalDay::parse(&state.logical_day).is_some()
                 && state.used_seconds.is_finite()
@@ -295,15 +296,5 @@ impl StateStore {
         atomic_write_durable(&self.file, &bytes, None, true, guard.primary_corrupt)?;
         guard.primary_corrupt = false;
         Ok(())
-    }
-
-    pub fn clear(&self) {
-        let mut guard = self.inner.lock().unwrap();
-        let _ = fs::remove_file(&self.file);
-        let _ = fs::remove_file(self.backup_path());
-        if let Some(parent) = self.file.parent() {
-            let _ = sync_parent_dir(parent);
-        }
-        guard.primary_corrupt = false;
     }
 }

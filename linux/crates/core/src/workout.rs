@@ -290,9 +290,8 @@ impl WorkoutArchive {
             let end_utc = session.end.with_timezone(&Utc);
             let earliest = start_utc - Duration::minutes(1);
 
-            let idx = readings.partition_point(|(_, entry)| {
-                entry.reading.time.with_timezone(&Utc) < earliest
-            });
+            let idx = readings
+                .partition_point(|(_, entry)| entry.reading.time.with_timezone(&Utc) < earliest);
 
             let mut matching = Vec::new();
             for (key, entry) in &readings[idx..] {
@@ -377,7 +376,10 @@ impl WorkoutArchive {
                     return archive;
                 }
                 None => {
-                    warn!("Workout archive file {} is unreadable.", candidate.display());
+                    warn!(
+                        "Workout archive file {} is unreadable.",
+                        candidate.display()
+                    );
                     unreadable.push(candidate);
                 }
             }

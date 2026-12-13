@@ -1,7 +1,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -42,7 +42,13 @@ impl IpcServer {
             fs::create_dir_all(parent)?;
         }
 
-        if socket_path.exists() {
+        if let Ok(metadata) = fs::symlink_metadata(&socket_path) {
+            if !metadata.file_type().is_socket() {
+                return Err(io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("Refusing to replace non-socket {}", socket_path.display()),
+                ));
+            }
             // Refuse to unlink an actively-listening socket owned by another daemon instance.
             match StdUnixStream::connect(&socket_path) {
                 Ok(_) => {

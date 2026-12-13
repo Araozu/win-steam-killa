@@ -113,8 +113,9 @@ impl TimerViewState {
                 .min(30.0)
                 .min(remaining.min(session_max - session_elapsed));
             if let Some(window_end) = r.window_ends_local {
-                let w_cap =
-                    ((window_end - policy_now).num_milliseconds() as f64 / 1000.0 + elapsed).max(0.0);
+                let w_cap = ((window_end - policy_now).num_milliseconds() as f64 / 1000.0
+                    + elapsed)
+                    .max(0.0);
                 played = played.min(w_cap);
             }
             remaining = (remaining - played).max(0.0);
@@ -188,7 +189,10 @@ pub fn describe_tray(state: &TimerViewState, policy_now: NaiveDateTime) -> (Stri
     }
     if r.in_cooldown {
         return (
-            format!("Cooldown: {} left", format_hm_floor(values.cooldown_remaining)),
+            format!(
+                "Cooldown: {} left",
+                format_hm_floor(values.cooldown_remaining)
+            ),
             TrayLevel::Blocked,
         );
     }

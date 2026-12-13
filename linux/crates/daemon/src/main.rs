@@ -3,7 +3,8 @@ mod linux_proc;
 mod workout_sync;
 
 use std::ffi::CString;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +21,10 @@ use crate::linux_proc::LinuxPlayProcesses;
 use crate::workout_sync::{WorkoutConnectionSettings, WorkoutConnectionStore, WorkoutSyncWorker};
 
 #[derive(Debug, Parser)]
-#[command(name = "steamtimerd", about = "Self-control Steam limiter daemon for Linux")]
+#[command(
+    name = "steamtimerd",
+    about = "Self-control Steam limiter daemon for Linux"
+)]
 struct Args {
     /// Unix socket path for client IPC
     #[arg(long, env = "STEAMTIMER_SOCKET", default_value = DEFAULT_SOCKET_PATH)]
@@ -46,7 +50,7 @@ struct Args {
     #[arg(long, env = "STEAMTIMER_SOCKET_MODE", default_value = "0660")]
     socket_mode: String,
 
-    /// Restrict process detection/enforcement to this Linux username (recommended)
+    /// Restrict process detection/enforcement to this Linux username (required as root unless --target-uid is set)
     #[arg(long, env = "STEAMTIMER_TARGET_USER")]
     target_user: Option<String>,
 
@@ -55,12 +59,12 @@ struct Args {
     target_uid: Option<u32>,
 }
 
-fn resolve_target_uid(args: &Args) -> Result<Option<u32>, String> {
+fn resolve_target_uid(args: &Args) -> Result<u32, String> {
     if let Some(uid) = args.target_uid {
         if uid == 0 {
             return Err("Refusing to target UID 0 (root).".into());
         }
-        return Ok(Some(uid));
+        return Ok(uid);
     }
     if let Some(ref user) = args.target_user
         && !user.trim().is_empty()
@@ -78,9 +82,27 @@ fn resolve_target_uid(args: &Args) -> Result<Option<u32>, String> {
         if uid == 0 {
             return Err("Refusing to target root user.".into());
         }
-        return Ok(Some(uid));
+        return Ok(uid);
     }
-    Ok(None)
+    let uid = unsafe { libc::geteuid() };
+    if uid == 0 {
+        return Err("Set --target-user or --target-uid before running as root.".into());
+    }
+    Ok(uid)
+}
+
+// The state file itself is atomically replaced on every save. Lock a stable
+// sibling before loading state, including when two launches use different sockets.
+fn lock_state(path: &Path) -> Result<File, Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let file = File::options().create(true).append(true).open(name)?;
+    file.try_lock()
+        .map_err(|err| format!("Cannot lock {} for steamtimerd: {err}", path.display()))?;
+    Ok(file)
 }
 
 #[tokio::main]
@@ -102,11 +124,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let target_uid = resolve_target_uid(&args)?;
 
-    info!(
-        "steamtimerd starting (target_uid={:?})...",
-        target_uid
-    );
+    info!("steamtimerd starting (target_uid={:?})...", target_uid);
 
+    let _state_lock = lock_state(&args.state_file)?;
     let store = StateStore::new(Some(args.state_file.clone()));
     let processes = Arc::new(LinuxPlayProcesses::new(target_uid));
     let engine = match TimerEngine::new(store, processes, None) {
@@ -143,12 +163,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Immediate tick on startup so reboot-resume kills fast if past deadline.
     {
         let eng = engine.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             for (title, body) in eng.tick() {
                 info!("[event] {title} — {body}");
             }
         })
-        .await;
+        .await?;
     }
 
     let mut ticker = tokio::time::interval(Duration::from_secs(CHECK_INTERVAL_SECS as u64));
@@ -185,11 +205,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ = ticker.tick() => {
                 let eng = engine.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     for (title, body) in eng.tick() {
                         info!("[event] {title} — {body}");
                     }
-                }).await;
+                }).await?;
             }
         }
     }

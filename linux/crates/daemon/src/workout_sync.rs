@@ -370,8 +370,13 @@ impl WorkoutSyncWorker {
             if configured {
                 let cfg = self.settings.current();
                 let (week, today) = self.engine.current_week_and_day();
-                match sync_archive(&self.http, &cfg.base_url, &cfg.api_token, &self.archive_path)
-                    .await
+                match sync_archive(
+                    &self.http,
+                    &cfg.base_url,
+                    &cfg.api_token,
+                    &self.archive_path,
+                )
+                .await
                 {
                     Ok(archive) => {
                         let earned = WorkoutCredit::for_week(&archive, &week, &today);
@@ -382,7 +387,9 @@ impl WorkoutSyncWorker {
                         ) {
                             Ok(()) => "Sync complete.".into(),
                             Err(err) => {
-                                warn!("Failed to persist updated workout credit to timer state: {err}");
+                                warn!(
+                                    "Failed to persist updated workout credit to timer state: {err}"
+                                );
                                 "Sync fetched workouts, but failed to save updated timer state."
                                     .into()
                             }

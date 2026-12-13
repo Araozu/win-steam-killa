@@ -4,14 +4,14 @@ use std::thread;
 use async_channel::Sender;
 use ksni::blocking::TrayMethods;
 use ksni::menu::StandardItem;
-use ksni::{MenuItem, OfflineReason, ToolTip, Tray};
+use ksni::{Icon, MenuItem, OfflineReason, ToolTip, Tray};
 use steamtimer_core::limits;
 use steamtimer_core::view_state::TrayLevel;
 use tracing::debug;
 
 #[derive(Debug, Clone)]
 pub enum TrayCommand {
-    Open,
+    Open(Option<String>),
     Recheck,
     ForceClose,
     Borrow,
@@ -30,6 +30,26 @@ struct SteamTimerTray {
     level: TrayLevel,
     borrow_label: String,
     borrow_enabled: bool,
+    icon: Option<Icon>,
+}
+
+// Some panels have no access to the application icon theme. Supply the
+// embedded clock as ARGB bytes as well as a theme name.
+fn clock_icon() -> Option<Icon> {
+    let svg = include_bytes!("../../../setup/dev.araoz.SteamTimer.svg");
+    let pixbuf = gtk4::gdk_pixbuf::Pixbuf::from_read(&svg[..]).ok()?;
+    if !pixbuf.has_alpha() {
+        return None;
+    }
+    let mut data = pixbuf.read_pixel_bytes().to_vec();
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel.rotate_right(1); // RGBA -> ARGB
+    }
+    Some(Icon {
+        width: pixbuf.width(),
+        height: pixbuf.height(),
+        data,
+    })
 }
 
 impl Tray for SteamTimerTray {
@@ -45,8 +65,12 @@ impl Tray for SteamTimerTray {
         match self.level {
             TrayLevel::Blocked => "dialog-error-symbolic".to_string(),
             TrayLevel::Low => "dialog-warning-symbolic".to_string(),
-            TrayLevel::Normal | TrayLevel::Unknown => "security-high-symbolic".to_string(),
+            TrayLevel::Normal | TrayLevel::Unknown => "dev.araoz.SteamTimer".to_string(),
         }
+    }
+
+    fn icon_pixmap(&self) -> Vec<Icon> {
+        self.icon.iter().cloned().collect()
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -58,12 +82,15 @@ impl Tray for SteamTimerTray {
     }
 
     fn watcher_offline(&self, reason: OfflineReason) -> bool {
-        debug!("StatusNotifierWatcher offline ({reason:?}); keeping tray ready for watcher startup");
+        debug!(
+            "StatusNotifierWatcher offline ({reason:?}); keeping tray ready for watcher startup"
+        );
         true
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let _ = self.tx.try_send(TrayCommand::Open);
+        let token = ksni::current_xdg_activation_token();
+        let _ = self.tx.try_send(TrayCommand::Open(token));
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -71,7 +98,7 @@ impl Tray for SteamTimerTray {
             StandardItem {
                 label: "Open".into(),
                 activate: Box::new(|this: &mut Self| {
-                    let _ = this.tx.try_send(TrayCommand::Open);
+                    this.activate(0, 0);
                 }),
                 ..Default::default()
             }
@@ -137,6 +164,7 @@ impl TrayController {
                 level: TrayLevel::Unknown,
                 borrow_label: limits::borrow_button_text(0),
                 borrow_enabled: false,
+                icon: clock_icon(),
             };
             let handle = match tray.assume_sni_available(true).spawn() {
                 Ok(h) => Some(h),

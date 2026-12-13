@@ -36,11 +36,12 @@ windows and the times shown in the app. The PC's time zone does not matter.
 
 ## Use (Linux — Rust + GTK4 / libadwaita)
 
-1. Ensure Rust, `gtk4`, and `libadwaita` are installed (already present on Arch/EndeavourOS with GNOME/GTK apps).
-2. Run `./linux/setup/install.sh` from the repository root. It builds release binaries, creates the `steamtimer` group, adds your user to it, installs `steamtimerd` as a root `systemd` service with a 5-minute watchdog timer, and installs desktop/autostart entries.
-3. Log out and back in (or run `newgrp steamtimer`) once so your user can access `/run/steamtimer/steamtimer.sock`.
-4. Launch **Steam Timer** (`steamtimer`) or add `exec steamtimer --hidden` to your Sway config for login notifications/tray. You can also run `steamtimer status --waybar` for a Waybar custom module.
-5. Uninstall with `./linux/setup/uninstall.sh`; usage history in `/var/lib/steamtimer` is retained.
+1. Install a current stable Rust toolchain, pkg-config, GTK 4.14+ and libadwaita 1.5+ with development files. The desktop app uses your session D-Bus. On Ubuntu 24.04 or newer the native packages are `pkg-config libgtk-4-dev libadwaita-1-dev librsvg2-common`.
+2. Run `./linux/setup/install.sh` from the repository root as the account that plays Steam. It builds once, uses sudo to install the binaries, sets up the `steamtimer` group, and starts a systemd daemon and five-minute watchdog. The daemon monitors only the configured account.
+3. Log out and back in once for group access to `/run/steamtimer/steamtimer.sock`. The app starts hidden on login. On Sway, add `exec steamtimer --hidden` if your session doesn't run XDG autostart entries.
+4. Open **Steam Timer** from the app launcher, run `steamtimer`, or click the tray clock or its **Open** menu item. These all reuse one window per desktop D-Bus session. Closing the window or pressing **Ctrl+W** hides it. Repeated `--hidden` launches leave it hidden.
+5. The icon requires a StatusNotifierItem tray host, such as Waybar's tray module or the GNOME AppIndicator extension. The launcher works without a tray. **Quit tray & notifications** exits the app. The daemon keeps enforcing limits. Run `steamtimer status --waybar` for a Waybar custom module.
+6. Uninstall with `./linux/setup/uninstall.sh`. Usage history in `/var/lib/steamtimer` is retained.
 
 ## Use (Windows)
 
@@ -77,8 +78,11 @@ Linux (Rust):
 
 ```sh
 cd linux
-cargo test --workspace
-cargo build --workspace --release
+cargo test --workspace --locked
+cargo build --workspace --release --locked
+bash tests/daemon.sh
+# Virtual display and private D-Bus session (requires Xvfb, xauth, xdotool, busctl and gio)
+xvfb-run -a dbus-run-session -- bash tests/desktop.sh
 ```
 
 Windows (.NET):

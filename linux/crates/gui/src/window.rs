@@ -161,29 +161,21 @@ impl MainUi {
         root_box.append(&section_title("Limits"));
 
         // Time of day card
-        let (tod_card, tod_bar, tod_start, tod_now, tod_end) = make_three_label_card(
-            "Time of day",
-            "bar-tod",
-        );
+        let (tod_card, tod_bar, tod_start, tod_now, tod_end) =
+            make_three_label_card("Time of day", "bar-tod");
         root_box.append(&tod_card);
 
         // Session length card
-        let (sess_card, sess_bar, sess_mid, sess_max) = make_two_label_card(
-            "Session length",
-            "bar-session",
-            "2h",
-        );
+        let (sess_card, sess_bar, sess_mid, sess_max) =
+            make_two_label_card("Session length", "bar-session", "2h");
         root_box.append(&sess_card);
 
         // Allowances section
         root_box.append(&section_title("Allowances"));
 
         // Daily budget card + borrow row
-        let (day_card, day_bar, day_mid, day_max) = make_two_label_card(
-            "Daily budget",
-            "bar-daily",
-            "—",
-        );
+        let (day_card, day_bar, day_mid, day_max) =
+            make_two_label_card("Daily budget", "bar-daily", "—");
         let borrow_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         borrow_row.set_margin_top(6);
         let tomorrow_label = gtk4::Label::builder()
@@ -437,7 +429,12 @@ impl MainUi {
             glib::spawn_future_local(async move {
                 while let Ok(cmd) = tray_rx.recv().await {
                     match cmd {
-                        TrayCommand::Open => u.show_main(),
+                        TrayCommand::Open(token) => {
+                            if let Some(token) = token {
+                                u.window.set_startup_id(&token);
+                            }
+                            u.show_main();
+                        }
                         TrayCommand::Recheck => {
                             u.send_action("recheck", DEFAULT_TIMEOUT, "Recheck", true)
                         }
@@ -485,7 +482,6 @@ impl MainUi {
     }
 
     pub fn show_main(&self) {
-        self.window.set_visible(true);
         self.window.present();
     }
 
@@ -571,7 +567,13 @@ impl MainUi {
         self.refresh_countdown();
     }
 
-    fn send_action(&self, cmd: &str, timeout: std::time::Duration, label: &str, notify_result: bool) {
+    fn send_action(
+        &self,
+        cmd: &str,
+        timeout: std::time::Duration,
+        label: &str,
+        notify_result: bool,
+    ) {
         {
             let mut st = self.shared.borrow_mut();
             if st.busy || st.allow_close {
@@ -620,7 +622,11 @@ impl MainUi {
                         let mut st = u.shared.borrow_mut();
                         st.last_note = Some(msg.clone());
                         if notify_result {
-                            st.notifier.send(&format!("{label_owned} failed"), &reply.problem, false);
+                            st.notifier.send(
+                                &format!("{label_owned} failed"),
+                                &reply.problem,
+                                false,
+                            );
                         }
                     }
                     u.mark_unavailable(Some(&reply.problem));
@@ -745,16 +751,7 @@ impl MainUi {
 
     fn refresh_countdown(&self) {
         let now = PolicyClock::now();
-        let (
-            busy,
-            service_available,
-            is_current,
-            problem,
-            elapsed,
-            last_note,
-            last_opt,
-            projected,
-        ) = {
+        let (busy, service_available, is_current, problem, elapsed, last_note, last_opt, projected) = {
             let mut st = self.shared.borrow_mut();
             if st.allow_close {
                 return;
@@ -948,8 +945,10 @@ impl MainUi {
             0.0
         };
         self.sess_bar.set_fraction(sess_frac);
-        self.sess_mid
-            .set_label(&format!("{} played", format_duration(values.session_elapsed)));
+        self.sess_mid.set_label(&format!(
+            "{} played",
+            format_duration(values.session_elapsed)
+        ));
         self.sess_max.set_label(&format_max(values.session_max));
 
         // Daily budget bar
@@ -997,7 +996,10 @@ impl MainUi {
         );
         if r.outside_play_hours {
             if let Some(next_ok) = r.next_play_allowed_local {
-                hours_line.push_str(&format!("\nBlocked until {}.", limits::format_clock(next_ok)));
+                hours_line.push_str(&format!(
+                    "\nBlocked until {}.",
+                    limits::format_clock(next_ok)
+                ));
             }
         } else if let Some(w_end) = r.window_ends_local {
             hours_line.push_str(&format!(
@@ -1105,7 +1107,13 @@ fn make_mid_right_row(initial_max: &str) -> (gtk4::CenterBox, gtk4::Label, gtk4:
 fn make_three_label_card(
     title: &str,
     bar_class: &str,
-) -> (gtk4::Box, gtk4::ProgressBar, gtk4::Label, gtk4::Label, gtk4::Label) {
+) -> (
+    gtk4::Box,
+    gtk4::ProgressBar,
+    gtk4::Label,
+    gtk4::Label,
+    gtk4::Label,
+) {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     card.add_css_class("card-box");
 

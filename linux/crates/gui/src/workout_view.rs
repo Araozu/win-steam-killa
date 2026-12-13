@@ -2,11 +2,11 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use chrono::Local;
 use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use libadwaita::prelude::*;
+use steamtimer_core::clock::PolicyClock;
 use steamtimer_core::protocol::{IpcRequest, WorkoutSyncStatus};
 use steamtimer_core::view_state::format_hm_floor;
 
@@ -57,9 +57,7 @@ impl WorkoutSyncPage {
             .title("Receiver connection")
             .build();
 
-        let url_row = adw::EntryRow::builder()
-            .title("Receiver URL")
-            .build();
+        let url_row = adw::EntryRow::builder().title("Receiver URL").build();
 
         let token_row = adw::PasswordEntryRow::builder()
             .title("Bearer token")
@@ -399,8 +397,12 @@ impl WorkoutSyncPage {
 
         let last_sync_txt = match st.status.as_ref().and_then(|s| s.last_success_utc) {
             Some(dt) => {
-                let local = dt.with_timezone(&Local);
-                format!("Last successful sync · {}", local.format("%Y-%m-%d %H:%M"))
+                let local = PolicyClock::from_utc(dt);
+                format!(
+                    "Last successful sync · {} {}",
+                    local.format("%Y-%m-%d %H:%M"),
+                    PolicyClock::LABEL
+                )
             }
             None => "Last successful sync · —".into(),
         };
